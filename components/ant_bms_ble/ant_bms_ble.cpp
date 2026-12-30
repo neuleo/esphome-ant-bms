@@ -242,6 +242,11 @@ void AntBmsBle::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t ga
       break;
     }
     case ESP_GATTC_SEARCH_CMPL_EVT: {
+      if (param->search_cmpl.status != ESP_GATT_OK) {
+        ESP_LOGW(TAG, "[%s] GATT service discovery failed, status=%d", ADDR_STR(this->parent_->address_str()),
+                 param->search_cmpl.status);
+        break;
+      }
       auto *characteristic = this->parent_->get_characteristic(ANT_BMS_SERVICE_UUID, ANT_BMS_CHARACTERISTIC_UUID);
       if (characteristic == nullptr) {
         ESP_LOGE(TAG, "[%s] No notify service found at device, not an ANT BMS..?",
@@ -264,9 +269,12 @@ void AntBmsBle::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t ga
       auto *descr = this->parent_->get_config_descriptor(this->characteristic_handle_);
       if (descr != nullptr) {
         uint8_t notify_en[2] = {0x01, 0x00};
-        esp_ble_gattc_write_char_descr(this->parent_->get_gattc_if(), this->parent_->get_conn_id(),
-                                       descr->handle, sizeof(notify_en), notify_en,
-                                       ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+        auto descr_status = esp_ble_gattc_write_char_descr(this->parent_->get_gattc_if(), this->parent_->get_conn_id(),
+                                                           descr->handle, sizeof(notify_en), notify_en,
+                                                           ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+        if (descr_status) {
+          ESP_LOGW(TAG, "esp_ble_gattc_write_char_descr failed, status=%d", descr_status);
+        }
       }
 
       ESP_LOGI(TAG, "Request status frame");
@@ -442,6 +450,15 @@ void AntBmsBle::on_status_data_(const std::vector<uint8_t> &data) {
 
   //   9   1  0x0E        Number of cells (14)                max 32
   uint8_t cells = data[9];
+  if (cells > 32 || temperature_sensors > 4) {
+    ESP_LOGW(TAG, "Skipping status frame with out-of-range counts (cells=%u, temps=%u)", cells, temperature_sensors);
+    return;
+  }
+  const size_t min_status_size = 112 + (static_cast<size_t>(cells) * 2) + (static_cast<size_t>(temperature_sensors) * 2);
+  if (data.size() < min_status_size) {
+    ESP_LOGW(TAG, "Skipping truncated status frame (%zu < %zu bytes)", data.size(), min_status_size);
+    return;
+  }
   this->publish_state_(this->battery_strings_sensor_, cells * 1.0f);
 
   //  10   8  0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00   Protection bitmask
@@ -865,7 +882,7 @@ bool AntBmsBle::authenticate_variable_(const uint8_t *data, uint8_t data_len) {
   for (int i = 0; i < data_len; i++) {
     frame.push_back(data[i]);
   }
-  auto crc = crc16(frame.data() + 1, frame.size());
+  auto crc = crc16(frame.data() + 1, frame.size() - 1);
   frame.push_back(crc >> 0);
   frame.push_back(crc >> 8);
   frame.push_back(0xAA);
